@@ -76,22 +76,68 @@ class PNNP_SID_Trainer(Base_Trainer):
                                     num_workers=self.args['num_workers'], pin_memory=False)
         self.cache_dir = f'/data/cache/{self.dstname}'
 
+    def build_synth_pool(self, n_pool):
+        """Pre-generate n_pool (noisy, clean) pairs on GPU to eliminate per-step PNNP overhead."""
+        log(f'Building synth pool: {n_pool} pairs ...')
+        d = self.dst['patch_size']  # already packed by raw2bayer before cropping
+        pool_noisy = torch.empty(n_pool, 4, d, d, dtype=torch.float16, device=self.device)
+        pool_clean = torch.empty(n_pool, 4, d, d, dtype=torch.float16, device=self.device)
+        bs = self.hyper['batch_size']
+        done = 0
+        self.net.eval()
+        t0 = time.time()
+        while done < n_pool:
+            b = min(bs, n_pool - done)
+            data = next(iter(self.dataloader_train))
+            imgs_lr, imgs_hr, ratio = self.preprocess(data, mode='train', preprocess=True)
+            pool_noisy[done:done+b] = imgs_lr[:b].half()
+            pool_clean[done:done+b] = imgs_hr[:b].half()
+            done += b
+            if done % (bs * 50) == 0:
+                log(f'  synth pool: {done}/{n_pool} ({(time.time()-t0):.0f}s)')
+        log(f'Synth pool ready: {n_pool} pairs, {(time.time()-t0):.0f}s, '
+            f'{n_pool*4*d*d*2*2/2**30:.1f} GiB fp16')
+        self.pool_noisy = pool_noisy
+        self.pool_clean = pool_clean
+        self.pool_size = n_pool
+
     def train(self):
         self.scheduler.step()
         lr = self.scheduler.get_last_lr()[0]
+
+        # Build synth pool if requested
+        use_pool = getattr(self.parser, 'synth_pool', 0) > 0
+        if use_pool:
+            self.build_synth_pool(self.parser.synth_pool)
+            steps_per_epoch = max(1, self.pool_size // self.hyper['batch_size'])
+        else:
+            steps_per_epoch = len(self.dataloader_train)
+
         for epoch in range(self.hyper['last_epoch']+1, self.hyper['stop_epoch']+1):
             # log init
             self.net.train()
             self.train_psnr.reset()
             runtime = {'preprocess':0, 'dataloader':0, 'net':0, 'bp':0, 'metric':0, 'total':1e-9}
             time_points = [0] * 10
-            time_points[0] = time.time()   
-            with tqdm(total=len(self.dataloader_train)) as t:                
-                for k, data in enumerate(self.dataloader_train):
-                    runtime['dataloader'] += timestamp(time_points, 1)
-                    # Preprocess
-                    imgs_lr, imgs_hr, ratio = self.preprocess(data, mode='train', preprocess=True)
-                    runtime['preprocess'] += timestamp(time_points, 2)
+            time_points[0] = time.time()
+            # 迭代器每个 epoch 只建一次：next(iter(dl)) 写在小循环里会
+            # 每一步都销毁并重建全部 worker（fork 开销 ~1s/步，慢 10 倍）
+            dl_iter = None if use_pool else iter(self.dataloader_train)
+            with tqdm(total=steps_per_epoch) as t:
+                for k in range(steps_per_epoch):
+                    if use_pool:
+                        # Sample from pre-generated pool
+                        idx = torch.randint(0, self.pool_size, (self.hyper['batch_size'],), device=self.device)
+                        imgs_lr = self.pool_noisy[idx].float()
+                        imgs_hr = self.pool_clean[idx].float()
+                        ratio = torch.ones(self.hyper['batch_size'], device=self.device)
+                        runtime['dataloader'] += timestamp(time_points, 1)
+                        runtime['preprocess'] += 0
+                    else:
+                        data = next(dl_iter)
+                        runtime['dataloader'] += timestamp(time_points, 1)
+                        imgs_lr, imgs_hr, ratio = self.preprocess(data, mode='train', preprocess=True)
+                        runtime['preprocess'] += timestamp(time_points, 2)
                     
                     # 训练
                     self.optimizer.zero_grad()
@@ -107,9 +153,9 @@ class PNNP_SID_Trainer(Base_Trainer):
 
                     # 更新tqdm的参数
                     with torch.no_grad():
-                        if self.arch['use_dpsv']: 
+                        if self.arch['use_dpsv']:
                             pred = pred[0]
-                        if 'rgb_gain' in data:
+                        if not use_pool and 'rgb_gain' in data:
                             data['rgb_gain'] = data['rgb_gain'].view_as(ratio)
                             pred = pred / data['rgb_gain']
                             imgs_hr = imgs_hr / data['rgb_gain']
@@ -144,13 +190,14 @@ class PNNP_SID_Trainer(Base_Trainer):
             logfile = os.path.join(self.sample_dir, f'{self.model_name}_train_psnr.pkl')
             self.train_psnr.plot_history(savefile=savefile, logfile=logfile)
             # if epoch % self.hyper['plot_freq'] == 0:
-            wb = data['wb'][0].numpy()
+            if not use_pool:
+                wb = data['wb'][0].numpy()
             if self.dst['ori'] is True:
                 imgs_lr = imgs_lr * ratio
                 pred = pred
                 imgs_hr = imgs_hr# * ratio
             
-            if self.save_plot:
+            if self.save_plot and not use_pool:
                 inputs = imgs_lr[0].detach().cpu().numpy().clip(0,1)
                 output = pred[0].detach().cpu().numpy()
                 target = imgs_hr[0].detach().cpu().numpy()
@@ -541,6 +588,8 @@ class PNNP_SID_Parser():
         self.parser.add_argument('--nofig', action='store_true', default=False, help="don't save_plot")
         self.parser.add_argument('--nohost', action='store_true', default=False, help="don't save_plot")
         self.parser.add_argument('--gpu', default="0", help="os.environ['CUDA_VISIBLE_DEVICES']")
+        self.parser.add_argument('--synth_pool', type=int, default=0,
+                                 help='pre-generate N synthetic pairs on GPU (0=off, 8192 recommended)')
         return self.parser.parse_args()
 
 if __name__ == '__main__':
