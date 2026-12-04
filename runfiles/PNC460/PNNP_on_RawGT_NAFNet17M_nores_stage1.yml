@@ -77,7 +77,7 @@ hyper:
   batch_size: 1
   last_epoch: 0
   step_size: 10
-  stop_epoch : 600
+  stop_epoch : 250
   T: 3
   coldstart: False
   num_workers: 4

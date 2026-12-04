@@ -75,9 +75,9 @@ hyper:
   lr_scheduler: 'WarmupCosine'
   learning_rate: 1.0e-4
   batch_size: 1
-  last_epoch: 600
+  last_epoch: 250
   step_size: 10
-  stop_epoch : 1000
+  stop_epoch : 400
   T: 2
   coldstart: False
   num_workers: 4
