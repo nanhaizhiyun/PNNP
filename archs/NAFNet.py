@@ -112,6 +112,7 @@ class NAFNet(nn.Module):
             'middle_blk_num': 12,
             'dec_blk_nums': [2, 2, 2, 2],
             'dw_expand': 2, 'ffn_expand': 2,
+            'global_res': True,   # False 时输出 = ending(x)，不加输入残差
         }
         if args is not None:
             for k in args:
@@ -139,5 +140,7 @@ class NAFNet(nn.Module):
             x = x + enc_skip
             x = decoder(x)
         x = self.ending(x)
-        x = x[:, :, :H, :W] + inp   # 全局残差（NAFNet 标准做法）
+        x = x[:, :, :H, :W]
+        if self.args['global_res']:
+            x = x + inp   # 全局残差（NAFNet 标准做法）
         return x
