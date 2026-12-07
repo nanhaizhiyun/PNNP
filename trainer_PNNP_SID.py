@@ -62,8 +62,25 @@ class PNNP_SID_Trainer(Base_Trainer):
         self.use_channels_last = self.hyper.get('channels_last', False)
         if self.use_channels_last:
             self.net = self.net.to(memory_format=torch.channels_last)
-        self.loss = Unet_Loss()
+        _ln = getattr(self.parser, 'loss', 'l1')
+        self.loss = Composite_Loss() if _ln == 'composite' else Unet_Loss()
+        log(f'Loss: {_ln}')
         self.corrector = IlluminanceCorrect()
+        # Distillation teacher
+        self.teacher = None
+        if hasattr(self.parser, 'teacher') and self.parser.teacher:
+            t_arch_name = getattr(self.parser, 'teacher_arch', 'UNetSeeInDark')
+            t_arch = globals()[t_arch_name]({'in_nc': 4, 'out_nc': 4, 'nf': 32,
+                                             'nframes': 1, 'use_dpsv': False,
+                                             'res': False, 'cascade': False,
+                                             'add': False, 'lock_wb': False})
+            t_sd = torch.load(self.parser.teacher, map_location='cpu', weights_only=True)
+            t_arch = load_weights(t_arch, t_sd, by_name=True)
+            t_arch = t_arch.to(self.device).eval()
+            for p in t_arch.parameters(): p.requires_grad_(False)
+            self.teacher = t_arch
+            self.distill_w = getattr(self.parser, 'distill_w', 0.5)
+            log(f'Distillation: teacher={t_arch_name} from {self.parser.teacher}, w={self.distill_w}')
         
         # Print Model Log
         self.print_model_log()
@@ -82,18 +99,18 @@ class PNNP_SID_Trainer(Base_Trainer):
         d = self.dst['patch_size']  # already packed by raw2bayer before cropping
         pool_noisy = torch.empty(n_pool, 4, d, d, dtype=torch.float16, device=self.device)
         pool_clean = torch.empty(n_pool, 4, d, d, dtype=torch.float16, device=self.device)
-        bs = self.hyper['batch_size']
         done = 0
         self.net.eval()
         t0 = time.time()
+        dl_iter = iter(self.dataloader_train)   # 只建一次，避免每步重建 worker
         while done < n_pool:
-            b = min(bs, n_pool - done)
-            data = next(iter(self.dataloader_train))
+            data = next(dl_iter)
             imgs_lr, imgs_hr, ratio = self.preprocess(data, mode='train', preprocess=True)
+            b = min(imgs_lr.shape[0], n_pool - done)   # 一次取回 crop_per_image 个 patch，全收
             pool_noisy[done:done+b] = imgs_lr[:b].half()
             pool_clean[done:done+b] = imgs_hr[:b].half()
             done += b
-            if done % (bs * 50) == 0:
+            if done % 800 < b:
                 log(f'  synth pool: {done}/{n_pool} ({(time.time()-t0):.0f}s)')
         log(f'Synth pool ready: {n_pool} pairs, {(time.time()-t0):.0f}s, '
             f'{n_pool*4*d*d*2*2/2**30:.1f} GiB fp16')
@@ -107,9 +124,12 @@ class PNNP_SID_Trainer(Base_Trainer):
 
         # Build synth pool if requested
         use_pool = getattr(self.parser, 'synth_pool', 0) > 0
+        # 池化采样批量：与 crop_per_image 对齐（每步 8 个 patch，且来自随机不同图，
+        # 比原路径"同一张图的 8 个 crop"梯度多样性更好）
+        pool_bs = self.dst['crop_per_image'] if use_pool else 0
         if use_pool:
             self.build_synth_pool(self.parser.synth_pool)
-            steps_per_epoch = max(1, self.pool_size // self.hyper['batch_size'])
+            steps_per_epoch = max(1, self.pool_size // pool_bs)
         else:
             steps_per_epoch = len(self.dataloader_train)
 
@@ -127,10 +147,10 @@ class PNNP_SID_Trainer(Base_Trainer):
                 for k in range(steps_per_epoch):
                     if use_pool:
                         # Sample from pre-generated pool
-                        idx = torch.randint(0, self.pool_size, (self.hyper['batch_size'],), device=self.device)
+                        idx = torch.randint(0, self.pool_size, (pool_bs,), device=self.device)
                         imgs_lr = self.pool_noisy[idx].float()
                         imgs_hr = self.pool_clean[idx].float()
-                        ratio = torch.ones(self.hyper['batch_size'], device=self.device)
+                        ratio = torch.ones(pool_bs, device=self.device)
                         runtime['dataloader'] += timestamp(time_points, 1)
                         runtime['preprocess'] += 0
                     else:
@@ -147,6 +167,12 @@ class PNNP_SID_Trainer(Base_Trainer):
                     if self.dst['ori'] is True:
                         pred = pred * ratio
                     loss = self.loss(pred.clamp(0,1), imgs_hr)
+                    # Distillation: student output vs teacher output
+                    if self.teacher is not None:
+                        with torch.no_grad():
+                            t_pred = self.teacher(imgs_lr).clamp(0, 1)
+                        loss = loss + self.distill_w * torch.nn.functional.l1_loss(
+                            pred.clamp(0, 1), t_pred)
                     loss.backward()
                     self.optimizer.step()
                     runtime['bp'] += timestamp(time_points, 4)
@@ -214,6 +240,10 @@ class PNNP_SID_Trainer(Base_Trainer):
                 self.dst_eval.fast_eval(on=True)
                 self.eval(epoch=epoch)
                 self.dst_eval.fast_eval(on=False)
+                model_dict = self.net.module.state_dict() if self.multi_gpu else self.net.state_dict()
+                torch.save(model_dict, f'{self.fast_ckpt}/{self.model_name}_last_model.pth')
+            elif epoch % 10 == 0:
+                # 定期落盘（训练曾被外部 SIGKILL 打断且无 checkpoint 可续）
                 model_dict = self.net.module.state_dict() if self.multi_gpu else self.net.state_dict()
                 torch.save(model_dict, f'{self.fast_ckpt}/{self.model_name}_last_model.pth')
             
@@ -590,6 +620,12 @@ class PNNP_SID_Parser():
         self.parser.add_argument('--gpu', default="0", help="os.environ['CUDA_VISIBLE_DEVICES']")
         self.parser.add_argument('--synth_pool', type=int, default=0,
                                  help='pre-generate N synthetic pairs on GPU (0=off, 8192 recommended)')
+        self.parser.add_argument('--teacher', default=None, help='path to teacher checkpoint for distillation')
+        self.parser.add_argument('--teacher_arch', default='UNetSeeInDark', help='teacher architecture name')
+        self.parser.add_argument('--loss', default='l1', choices=['l1', 'composite'],
+                                 help='l1 = pure L1 (original); composite = paper Eq(5) 0.6*L1+0.4*chromatic')
+        self.parser.add_argument('--distill_w', type=float, default=0.5,
+                                 help='weight of distillation loss (L1 student vs teacher)')
         return self.parser.parse_args()
 
 if __name__ == '__main__':
