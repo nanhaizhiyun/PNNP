@@ -217,8 +217,10 @@ def generate_noisy_proxy(proxy_net, y=None, camera_type=None,  noise_code='p', p
         N_c = torch.cat((N_c1, N_c2, N_c2, N_c1), dim=1) * N_fpncol
     else:
         N_r = N_c = 0
-    # 量化噪声
-    N_q = (torch.rand(y.shape, device=p['device']) - 0.5) * p['q'] * (p['wp'] - p['bl']) if use_Q else 0
+    # 量化：真实 ADC 是对总电荷取整，不是叠加均匀抖动。
+    # σ<1 LSB 时取整会形成梳状分布（如 ISO100 的 63/64/65 三值），
+    # 抖动近似无法复现该结构，故 N_q 置 0，改在求和之后统一 round（见下）。
+    N_q = 0
     # 偏置项
     # N_bias = torch.from_numpy(p['bias'].reshape(1,-1,1,1)) if use_D else 0
     N_bias = torch.randn((1,1,1,1), dtype=torch.float32, device=p['device']) * 0.002 * p['ISO']**0.5 # 标定经验统计规律
@@ -231,8 +233,14 @@ def generate_noisy_proxy(proxy_net, y=None, camera_type=None,  noise_code='p', p
         N_proxy = proxy_net.sample(p)
         N_proxy = N_proxy.permute(1,0,2,3) #reshape(*y.shape)
 
+    # 求和（DN 单位）
+    x = N_proxy + N_p + N_read + N_r + N_c + N_q + N_bias
+    # 量化到 ADC 台阶（q*(wp-bl) ≈ 1 LSB）——对应真实传感器的取整行为
+    if use_Q:
+        step = p['q'] * (p['wp'] - p['bl'])
+        x = torch.round(x / step) * step
     # 归一化回[0, 1]
-    x = (N_proxy + N_p + N_read + N_r + N_c + N_q + N_bias) / (p['wp'] - p['bl'])
+    x = x / (p['wp'] - p['bl'])
     # 模拟实际raw的clip情况
     x = torch.clamp(x, 0, 1) if clip is True else torch.clamp(x, -p['bl']/p['wp'], 1)
     # ori_brightness
@@ -288,8 +296,10 @@ def generate_noisy_flow(proxy_net, y=None, camera_type=None,  noise_code='p', pa
         N_c = torch.cat((N_c1, N_c2, N_c2, N_c1), dim=1) * N_fpncol
     else:
         N_r = N_c = 0
-    # 量化噪声
-    N_q = (torch.rand(y.shape, device=p['device']) - 0.5) * p['q'] * (p['wp'] - p['bl']) if use_Q else 0
+    # 量化：真实 ADC 是对总电荷取整，不是叠加均匀抖动。
+    # σ<1 LSB 时取整会形成梳状分布（如 ISO100 的 63/64/65 三值），
+    # 抖动近似无法复现该结构，故 N_q 置 0，改在求和之后统一 round（见下）。
+    N_q = 0
     # 偏置项
     # N_bias = torch.from_numpy(p['bias'].reshape(1,-1,1,1)) if use_D else 0
     N_bias = torch.randn((1,1,1,1), dtype=torch.float32, device=p['device']) * 0.001 * p['ISO']**0.5 # 标定统计规律
@@ -304,8 +314,14 @@ def generate_noisy_flow(proxy_net, y=None, camera_type=None,  noise_code='p', pa
         }
         N_proxy = proxy_net.sample(**kwargs)
 
+    # 求和（DN 单位）
+    x = N_proxy + N_p + N_read + N_r + N_c + N_q + N_bias
+    # 量化到 ADC 台阶（q*(wp-bl) ≈ 1 LSB）——对应真实传感器的取整行为
+    if use_Q:
+        step = p['q'] * (p['wp'] - p['bl'])
+        x = torch.round(x / step) * step
     # 归一化回[0, 1]
-    x = (N_proxy + N_p + N_read + N_r + N_c + N_q + N_bias) / (p['wp'] - p['bl'])
+    x = x / (p['wp'] - p['bl'])
     # 模拟实际raw的clip情况
     x = torch.clamp(x, 0, 1) if clip is True else torch.clamp(x, -p['bl']/p['wp'], 1)
     # ori_brightness
