@@ -28,7 +28,12 @@ def get_camera_proxy_params(camera_type=None):
         'ratio_min':20, 'ratio_max':80,
         'ISOmin':100, 'ISOmax':1550, 'tmin':1, 'tmax':240, # exposure time(ms)
         # 像素读噪声先验由暗帧实测拟合: std(ISO) = [0.60, 0.94, 1.50, 2.55, 4.32] DN, log斜率~0.72
-        'sigRk':0.72,  'sigRb':-1.5,   'sigRsig':0.03,   # TODO: 行噪声无法从暗帧分离，粗估
+        # 行/列噪声：2026-12-08 从暗帧重标定（20 帧/ISO，先平均得 FPN 再取残差逐行/列均值）
+        # row σ(DN)@ISO[100,200,400,800,1550]=[0.0315,0.0352,0.0468,0.0717,0.1352]
+        # ln(σ)=0.527·ln(ISO)-6.053 (R²=0.92)；col σ = 0.53×row (R²=0.997)
+        # 旧值 (sigRk=0.72, sigRb=-1.5) 偏高 2-44 倍且趋势反向（随 ISO 下降）
+        'sigRk':0.5267, 'sigRb':-6.0526, 'sigRsig':0.03, 'sigRvar':'iso',
+        'fpn_row':0.0, 'fpn_col':0.53,   # 行噪声=sigR；列噪声=0.53×sigR（覆盖默认 0.25/0.15）
         'sigGsk':0.72, 'sigGsb':-0.84, 'sigGssig':0.03,
     }
     cam_noisy_params['SonyA7S2_lowISO'] = {
@@ -100,7 +105,8 @@ def sample_params_proxy(camera_type='SonyA7S2', ln_ratio=False, ratio_min=None, 
     K = get_K(p, iso)
     log_K = np.log(K)
     mu_TL = p['sigTLk']*log_K + p['sigTLb'] if 'sigTLk' in p else q
-    mu_R = p['sigRk']*log_K + p['sigRb'] if 'sigRk' in p else q
+    _sigR_var = (np.log(iso) if p.get('sigRvar', 'K') == 'iso' else log_K)
+    mu_R = p['sigRk']*_sigR_var + p['sigRb'] if 'sigRk' in p else q
     mu_Gs = p['sigGsk']*log_K + p['sigGsb'] if 'sigGsk' in p else q
     log_sigTL = np.random.normal(loc=mu_TL, scale=p['sigTLsig']) if 'sigTLk' in p else 0
     log_sigR = np.random.normal(loc=mu_R, scale=p['sigRsig']) if 'sigRk' in p else 0
@@ -148,7 +154,8 @@ def sample_params_proxy_specificISO(camera_type='SonyA7S2', iso=1600):
     K = get_K(p, iso)
     log_K = np.log(K)
     mu_TL = p['sigTLk']*log_K + p['sigTLb'] if 'sigTLk' in p else q
-    mu_R = p['sigRk']*log_K + p['sigRb'] if 'sigRk' in p else q
+    _sigR_var = (np.log(iso) if p.get('sigRvar', 'K') == 'iso' else log_K)
+    mu_R = p['sigRk']*_sigR_var + p['sigRb'] if 'sigRk' in p else q
     mu_Gs = p['sigGsk']*log_K + p['sigGsb'] if 'sigGsk' in p else q
     log_sigTL = mu_TL
     log_sigR = mu_R
@@ -205,7 +212,7 @@ def generate_noisy_proxy(proxy_net, y=None, camera_type=None,  noise_code='p', p
     # 行噪声
     if use_R:
         # 因为此处是rgbg, 每两个是一行
-        N_fpnrow, N_fpncol = 0.25, 0.15
+        N_fpnrow, N_fpncol = p.get('fpn_row', 0.25), p.get('fpn_col', 0.15)
         if use_Joint and torch.rand(1) < 0.1:
             N_fpnrow = N_fpnrow * 10
             N_fpncol = N_fpncol * 10
@@ -284,7 +291,7 @@ def generate_noisy_flow(proxy_net, y=None, camera_type=None,  noise_code='p', pa
     # 行噪声
     if use_R:
         # 因为此处是rgbg, 每两个是一行
-        N_fpnrow, N_fpncol = 0,0#0.25, 0.15
+        N_fpnrow, N_fpncol = 0, 0   # generate_noisy_flow 的独立副本，保持原行为
         if use_Joint and torch.rand(1) < 0.1:
             N_fpnrow = N_fpnrow * 10
             N_fpncol = N_fpncol * 10
