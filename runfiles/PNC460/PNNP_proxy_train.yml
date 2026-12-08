@@ -17,7 +17,7 @@ dst:
   patch_size: 1024
   remove_frame_mean: True
   max_frames_per_iso: 0            # 45 帧/ISO（3 曝光 × 15），暗电流已验证可忽略
-  hot_pixel_k: 10.0
+  hot_pixel_k: 0.0
 
 arch_proxy:
   name: 'pw_iso_pnc460'
